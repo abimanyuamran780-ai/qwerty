@@ -1,0 +1,451 @@
+import pygame
+import cv2
+import mediapipe as mp
+import numpy as np
+from collections import deque
+import serial
+import time
+import random
+
+class SurgicalRobotGame:
+    def __init__(self):
+        pygame.init()
+        
+        # Screen settings
+        self.WIDTH = 1280
+        self.HEIGHT = 720
+        self.screen = pygame.display.set_mode((self.WIDTH, self.HEIGHT))
+        pygame.display.set_caption("🤖 Surgical Robot Simulator - Game Edition")
+        self.clock = pygame.time.Clock()
+        self.fps = 60
+        
+        # Colors
+        self.BLACK = (0, 0, 0)
+        self.WHITE = (255, 255, 255)
+        self.GREEN = (0, 255, 0)
+        self.RED = (255, 0, 0)
+        self.BLUE = (0, 100, 255)
+        self.YELLOW = (255, 255, 0)
+        self.GRAY = (100, 100, 100)
+        
+        # Font
+        self.font_large = pygame.font.Font(None, 72)
+        self.font_medium = pygame.font.Font(None, 48)
+        self.font_small = pygame.font.Font(None, 32)
+        self.font_tiny = pygame.font.Font(None, 24)
+        
+        # Game States
+        self.STATE_MENU = "menu"
+        self.STATE_GAME = "game"
+        self.STATE_LEVEL = "level_select"
+        self.STATE_GAMEOVER = "gameover"
+        self.STATE_WIN = "win"
+        self.current_state = self.STATE_MENU
+        
+        # Game variables
+        self.score = 0
+        self.level = 1
+        self.health = 100
+        self.time_remaining = 60
+        self.game_start_time = 0
+        
+        # MediaPipe
+        self.mp_hands = mp.solutions.hands
+        self.hands = self.mp_hands.Hands(
+            static_image_mode=False,
+            max_num_hands=1,
+            min_detection_confidence=0.7
+        )
+        self.mp_drawing = mp.solutions.drawing_utils
+        
+        # Camera
+        self.cap = cv2.VideoCapture(0)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        
+        # Game objects
+        self.robot_pos = [self.WIDTH // 2, self.HEIGHT // 2]
+        self.robot_angle = 0
+        self.hand_pos = [320, 240]
+        self.hand_history = deque(maxlen=10)
+        
+        # Targets to click
+        self.targets = []
+        self.target_radius = 30
+        
+        # Obstacles
+        self.obstacles = []
+        
+        # Serial connection (optional)
+        self.serial_conn = None
+        try:
+            self.serial_conn = serial.Serial('COM3', 9600, timeout=1)
+        except:
+            pass
+    
+    def generate_targets(self, count):
+        """Generate target positions untuk level ini"""
+        self.targets = []
+        for _ in range(count):
+            x = random.randint(100, self.WIDTH - 100)
+            y = random.randint(100, self.HEIGHT - 100)
+            self.targets.append({
+                'x': x,
+                'y': y,
+                'radius': self.target_radius,
+                'active': True,
+                'color': self.GREEN
+            })
+    
+    def generate_obstacles(self, count):
+        """Generate obstacles untuk level ini"""
+        self.obstacles = []
+        for _ in range(count):
+            x = random.randint(100, self.WIDTH - 100)
+            y = random.randint(100, self.HEIGHT - 100)
+            self.obstacles.append({
+                'x': x,
+                'y': y,
+                'width': 40,
+                'height': 40,
+                'color': self.RED
+            })
+    
+    def detect_hand(self):
+        """Detect hand position from camera"""
+        ret, frame = self.cap.read()
+        if not ret:
+            return None
+        
+        frame = cv2.flip(frame, 1)
+        h, w, c = frame.shape
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
+        results = self.hands.process(rgb_frame)
+        
+        if results.multi_hand_landmarks:
+            hand = results.multi_hand_landmarks[0]
+            index_finger = hand.landmark[8]  # Jari telunjuk
+            
+            # Map posisi ke layar game
+            game_x = int((1 - index_finger.x) * self.WIDTH)
+            game_y = int(index_finger.y * self.HEIGHT)
+            
+            self.hand_pos = [game_x, game_y]
+            self.hand_history.append((game_x, game_y))
+            
+            return (game_x, game_y)
+        
+        return None
+    
+    def draw_menu(self):
+        """Draw main menu"""
+        self.screen.fill(self.BLACK)
+        
+        # Title
+        title = self.font_large.render("🤖 SURGICAL ROBOT GAME", True, self.GREEN)
+        title_rect = title.get_rect(center=(self.WIDTH // 2, 100))
+        self.screen.blit(title, title_rect)
+        
+        # Subtitle
+        subtitle = self.font_medium.render("Control with your HAND!", True, self.WHITE)
+        subtitle_rect = subtitle.get_rect(center=(self.WIDTH // 2, 180))
+        self.screen.blit(subtitle, subtitle_rect)
+        
+        # Menu options
+        y_pos = 300
+        options = [
+            "PRESS SPACE to START",
+            "PRESS H for HELP",
+            "PRESS L for LEVELS",
+            "PRESS Q to QUIT"
+        ]
+        
+        for option in options:
+            text = self.font_small.render(option, True, self.YELLOW)
+            text_rect = text.get_rect(center=(self.WIDTH // 2, y_pos))
+            self.screen.blit(text, text_rect)
+            y_pos += 80
+        
+        # Instructions
+        inst = self.font_tiny.render("Move your hand to aim, pinch to click!", True, self.GRAY)
+        inst_rect = inst.get_rect(center=(self.WIDTH // 2, self.HEIGHT - 50))
+        self.screen.blit(inst, inst_rect)
+    
+    def draw_game(self):
+        """Draw main game screen"""
+        self.screen.fill(self.BLACK)
+        
+        # Draw surgical area (safe zone)
+        pygame.draw.rect(self.screen, self.BLUE, (50, 50, self.WIDTH - 100, self.HEIGHT - 150), 3)
+        area_text = self.font_small.render("SURGICAL AREA", True, self.BLUE)
+        self.screen.blit(area_text, (60, 60))
+        
+        # Draw targets (green circles to click)
+        for target in self.targets:
+            if target['active']:
+                pygame.draw.circle(
+                    self.screen,
+                    target['color'],
+                    (target['x'], target['y']),
+                    target['radius']
+                )
+                pygame.draw.circle(
+                    self.screen,
+                    self.WHITE,
+                    (target['x'], target['y']),
+                    target['radius'],
+                    2
+                )
+        
+        # Draw obstacles (red squares to avoid)
+        for obstacle in self.obstacles:
+            pygame.draw.rect(
+                self.screen,
+                obstacle['color'],
+                (obstacle['x'] - 20, obstacle['y'] - 20, 40, 40)
+            )
+            pygame.draw.rect(
+                self.screen,
+                self.WHITE,
+                (obstacle['x'] - 20, obstacle['y'] - 20, 40, 40),
+                2
+            )
+        
+        # Draw hand cursor
+        pygame.draw.circle(self.screen, self.GREEN, self.hand_pos, 10)
+        pygame.draw.circle(self.screen, self.WHITE, self.hand_pos, 10, 2)
+        
+        # Draw UI (top)
+        self.draw_ui()
+    
+    def draw_ui(self):
+        """Draw UI elements (score, health, time)"""
+        # Score
+        score_text = self.font_small.render(f"Score: {self.score}", True, self.WHITE)
+        self.screen.blit(score_text, (10, 10))
+        
+        # Level
+        level_text = self.font_small.render(f"Level: {self.level}", True, self.WHITE)
+        self.screen.blit(level_text, (self.WIDTH // 2 - 50, 10))
+        
+        # Health bar
+        health_color = self.GREEN if self.health > 50 else self.YELLOW if self.health > 25 else self.RED
+        pygame.draw.rect(self.screen, health_color, (self.WIDTH - 250, 10, self.health * 2, 30))
+        pygame.draw.rect(self.screen, self.WHITE, (self.WIDTH - 250, 10, 200, 30), 2)
+        health_text = self.font_small.render(f"Health: {self.health}%", True, self.WHITE)
+        self.screen.blit(health_text, (self.WIDTH - 240, 12))
+        
+        # Timer
+        timer_text = self.font_small.render(f"Time: {self.time_remaining}s", True, self.WHITE)
+        self.screen.blit(timer_text, (10, self.HEIGHT - 40))
+    
+    def draw_level_select(self):
+        """Draw level selection screen"""
+        self.screen.fill(self.BLACK)
+        
+        title = self.font_large.render("SELECT LEVEL", True, self.GREEN)
+        title_rect = title.get_rect(center=(self.WIDTH // 2, 50))
+        self.screen.blit(title, title_rect)
+        
+        levels = [
+            (1, "EASY - 3 targets", self.GREEN),
+            (2, "NORMAL - 5 targets", self.YELLOW),
+            (3, "HARD - 8 targets + obstacles", self.RED),
+        ]
+        
+        y_pos = 200
+        for level_num, desc, color in levels:
+            text = self.font_medium.render(f"Level {level_num}: {desc}", True, color)
+            text_rect = text.get_rect(center=(self.WIDTH // 2, y_pos))
+            self.screen.blit(text, text_rect)
+            y_pos += 120
+        
+        inst = self.font_small.render("Press 1, 2, or 3 to select level | Press ESC to go back", True, self.GRAY)
+        inst_rect = inst.get_rect(center=(self.WIDTH // 2, self.HEIGHT - 50))
+        self.screen.blit(inst, inst_rect)
+    
+    def draw_gameover(self):
+        """Draw game over screen"""
+        self.screen.fill(self.BLACK)
+        
+        title = self.font_large.render("GAME OVER!", True, self.RED)
+        title_rect = title.get_rect(center=(self.WIDTH // 2, 100))
+        self.screen.blit(title, title_rect)
+        
+        score_text = self.font_medium.render(f"Final Score: {self.score}", True, self.WHITE)
+        score_rect = score_text.get_rect(center=(self.WIDTH // 2, 250))
+        self.screen.blit(score_text, score_rect)
+        
+        inst = self.font_small.render("Press SPACE to play again or Q to quit", True, self.YELLOW)
+        inst_rect = inst.get_rect(center=(self.WIDTH // 2, self.HEIGHT - 50))
+        self.screen.blit(inst, inst_rect)
+    
+    def draw_win(self):
+        """Draw win screen"""
+        self.screen.fill(self.BLACK)
+        
+        title = self.font_large.render("YOU WIN! 🎉", True, self.GREEN)
+        title_rect = title.get_rect(center=(self.WIDTH // 2, 100))
+        self.screen.blit(title, title_rect)
+        
+        score_text = self.font_medium.render(f"Score: {self.score}", True, self.WHITE)
+        score_rect = score_text.get_rect(center=(self.WIDTH // 2, 250))
+        self.screen.blit(score_text, score_rect)
+        
+        next_level_text = self.font_medium.render(f"Next: Level {self.level + 1}", True, self.YELLOW)
+        next_level_rect = next_level_text.get_rect(center=(self.WIDTH // 2, 350))
+        self.screen.blit(next_level_text, next_level_rect)
+        
+        inst = self.font_small.render("Press SPACE to continue or Q to quit", True, self.YELLOW)
+        inst_rect = inst.get_rect(center=(self.WIDTH // 2, self.HEIGHT - 50))
+        self.screen.blit(inst, inst_rect)
+    
+    def check_target_hit(self):
+        """Check if hand hits any target"""
+        for target in self.targets:
+            if target['active']:
+                dist = np.sqrt(
+                    (self.hand_pos[0] - target['x'])**2 +
+                    (self.hand_pos[1] - target['y'])**2
+                )
+                if dist < target['radius'] + 10:
+                    target['active'] = False
+                    self.score += 10
+                    return True
+        return False
+    
+    def check_obstacle_hit(self):
+        """Check if hand hits any obstacle"""
+        for obstacle in self.obstacles:
+            if (abs(self.hand_pos[0] - obstacle['x']) < 30 and
+                abs(self.hand_pos[1] - obstacle['y']) < 30):
+                self.health -= 10
+                return True
+        return False
+    
+    def check_level_complete(self):
+        """Check if all targets are hit"""
+        for target in self.targets:
+            if target['active']:
+                return False
+        return True
+    
+    def start_level(self, level):
+        """Start a specific level"""
+        self.level = level
+        self.score = 0
+        self.health = 100
+        self.time_remaining = 60 + (level * 10)
+        self.game_start_time = time.time()
+        self.targets = []
+        self.obstacles = []
+        
+        if level == 1:
+            self.generate_targets(3)
+            self.generate_obstacles(0)
+        elif level == 2:
+            self.generate_targets(5)
+            self.generate_obstacles(2)
+        elif level == 3:
+            self.generate_targets(8)
+            self.generate_obstacles(5)
+        
+        self.current_state = self.STATE_GAME
+    
+    def handle_events(self):
+        """Handle keyboard and mouse events"""
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return False
+            
+            if event.type == pygame.KEYDOWN:
+                if self.current_state == self.STATE_MENU:
+                    if event.key == pygame.K_SPACE:
+                        self.current_state = self.STATE_LEVEL
+                    elif event.key == pygame.K_q:
+                        return False
+                
+                elif self.current_state == self.STATE_LEVEL:
+                    if event.key == pygame.K_1:
+                        self.start_level(1)
+                    elif event.key == pygame.K_2:
+                        self.start_level(2)
+                    elif event.key == pygame.K_3:
+                        self.start_level(3)
+                    elif event.key == pygame.K_ESCAPE:
+                        self.current_state = self.STATE_MENU
+                
+                elif self.current_state == self.STATE_GAME:
+                    if event.key == pygame.K_ESCAPE:
+                        self.current_state = self.STATE_MENU
+                    elif event.key == pygame.K_q:
+                        return False
+                
+                elif self.current_state == self.STATE_GAMEOVER:
+                    if event.key == pygame.K_SPACE:
+                        self.current_state = self.STATE_LEVEL
+                    elif event.key == pygame.K_q:
+                        return False
+                
+                elif self.current_state == self.STATE_WIN:
+                    if event.key == pygame.K_SPACE:
+                        self.start_level(self.level + 1)
+                    elif event.key == pygame.K_q:
+                        return False
+        
+        return True
+    
+    def update(self):
+        """Update game state"""
+        if self.current_state == self.STATE_GAME:
+            # Detect hand
+            self.detect_hand()
+            
+            # Update timer
+            elapsed = time.time() - self.game_start_time
+            self.time_remaining = max(0, 60 + (self.level * 10) - int(elapsed))
+            
+            # Check hits
+            self.check_target_hit()
+            self.check_obstacle_hit()
+            
+            # Check win condition
+            if self.check_level_complete():
+                self.current_state = self.STATE_WIN
+            
+            # Check lose condition
+            if self.health <= 0 or self.time_remaining <= 0:
+                self.current_state = self.STATE_GAMEOVER
+    
+    def draw(self):
+        """Draw appropriate screen based on state"""
+        if self.current_state == self.STATE_MENU:
+            self.draw_menu()
+        elif self.current_state == self.STATE_LEVEL:
+            self.draw_level_select()
+        elif self.current_state == self.STATE_GAME:
+            self.draw_game()
+        elif self.current_state == self.STATE_GAMEOVER:
+            self.draw_gameover()
+        elif self.current_state == self.STATE_WIN:
+            self.draw_win()
+        
+        pygame.display.flip()
+    
+    def run(self):
+        """Main game loop"""
+        running = True
+        while running:
+            running = self.handle_events()
+            self.update()
+            self.draw()
+            self.clock.tick(self.fps)
+        
+        pygame.quit()
+        self.cap.release()
+        cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    game = SurgicalRobotGame()
+    game.run()
